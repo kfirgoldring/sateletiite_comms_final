@@ -1,37 +1,42 @@
 """
 receiver.py — Ground-station receiver for the satellite downlink.
 
-Noise model (each stage independent):
-  1. Sky / antenna noise  — cosmic + atmospheric background seen by the dish
-  2. LNA thermal noise    — front-end amplifier referred to its input
+Front-end chain (in order):
+  1. Dish antenna  — sky/antenna noise (20 K default)
+  2. LO            — phase noise (-100 dBc/Hz @ 100 Hz offset)
+  3. LNA           — thermal noise (input-referred) then gain (1e6 linear)
 
-Both are computed from physical noise temperatures so that the combined
-noise power is determined by hardware parameters, not a hand-tuned SNR knob.
+All noise powers are derived from physical temperatures / noise figures.
 
-Signal processing chain:
-  sky noise + LNA noise → RRC matched filter → symbol sync → 16-QAM demod
+DSP chain (after front-end):
+  RRC matched filter → symbol sync → AGC → 16-QAM hard-decision demod
 """
 
 import numpy as np
 from scipy.signal import upfirdn
 
-_K = 1.3806e-23   # Boltzmann constant (J/K)
-_T0 = 290.0       # ITU reference temperature (K)
+_K  = 1.3806e-23   # Boltzmann constant (J/K)
+_T0 = 290.0        # ITU reference temperature (K)
 
 
 class Receiver:
     """
     Ground-station downlink receiver.
 
-    Noise parameters
-    ----------------
-    rx_antenna_gain_db : Ground dish gain (dBi). Default 45 dBi (~3.5 m dish at 4 GHz).
-    sky_noise_temp_k   : Antenna noise temperature from sky + atmosphere (K).
-                         Typical clear-sky C-band GEO: 30–80 K. Default 50 K.
-    rx_noise_figure_db : LNA noise figure (dB). Default 1.5 dB (good low-noise amp).
-    symbol_rate_hz     : Symbol rate = noise bandwidth proxy (Hz). Default 1 Msym/s.
-    eirp_dbw           : Satellite EIRP (dBW). Used to compute received signal power.
-    fspl_db            : Free-space path loss (dB). Used to compute received signal power.
+    Antenna / front-end parameters
+    --------------------------------
+    rx_antenna_gain_db    : Dish gain (dBi). Default 45 dBi.
+    sky_noise_temp_k      : Antenna noise temperature (K). Default 20 K.
+    phase_noise_dbc_hz    : LO phase noise PSD (dBc/Hz). Default -100 dBc/Hz.
+    phase_noise_offset_hz : Reference offset for the phase noise spec (Hz). Default 100 Hz.
+    phase_noise_bw_hz     : One-sided noise bandwidth for phase noise integration (Hz).
+                            Default 2e5 Hz.
+    lna_gain_linear       : LNA power gain (linear). Default 1e6 (= 60 dB).
+    rx_noise_figure_db    : LNA noise figure (dB). Default 1.5 dB.
+
+    Link budget inputs
+    ------------------
+    symbol_rate_hz, eirp_dbw, fspl_db
 
     DSP parameters
     --------------
@@ -45,17 +50,28 @@ class Receiver:
         # DSP
         modulation_order: int = 16,
         samples_per_symbol: int = 4,
-        rolloff: float = 0.25,
-        filter_span_symbols: int = 10,
+        rolloff: float = 0.3,
+        filter_span_symbols: int = 6,
         # Antenna
         rx_antenna_gain_db: float = 45.0,
-        # Noise sources
-        sky_noise_temp_k: float = 50.0,
+        # Antenna noise
+        sky_noise_temp_k: float = 20.0,
+        # LO phase noise
+        phase_noise_dbc_hz: float = -100.0,
+        phase_noise_offset_hz: float = 100.0,
+        phase_noise_bw_hz: float = 2e5,
+        # LNA
+        lna_gain_linear: float = 1e6,
         rx_noise_figure_db: float = 1.5,
-        # Link budget inputs (set from transmitter + channel after construction)
+        # AGC
+        agc_step_size: float = 0.01,
+        agc_target_power_db: float = -1.0,
+        agc_window: int = 256,
+        agc_max_gain: float = 400.0,
+        # Link budget inputs
         symbol_rate_hz: float = 1e6,
-        eirp_dbw: float = 22.435,   # default = 10 dBW Tx + 12.435 dBi Tx gain
-        fspl_db: float = 195.52,    # default = 4 GHz / 35 600 km
+        eirp_dbw: float = 22.435,
+        fspl_db: float = 195.52,
         random_seed: int | None = None,
     ):
         self.M = modulation_order
@@ -64,59 +80,51 @@ class Receiver:
         self.span = filter_span_symbols
         self.bits_per_symbol = int(np.log2(self.M))
 
-        self.rx_antenna_gain_db = rx_antenna_gain_db
-        self.sky_noise_temp_k = sky_noise_temp_k
-        self.rx_noise_figure_db = rx_noise_figure_db
-        self.symbol_rate_hz = symbol_rate_hz
-        self.eirp_dbw = eirp_dbw
-        self.fspl_db = fspl_db
+        self.rx_antenna_gain_db   = rx_antenna_gain_db
+        self.sky_noise_temp_k     = sky_noise_temp_k
+        self.phase_noise_dbc_hz   = phase_noise_dbc_hz
+        self.phase_noise_offset_hz = phase_noise_offset_hz
+        self.phase_noise_bw_hz    = phase_noise_bw_hz
+        self.lna_gain_linear      = lna_gain_linear
+        self.rx_noise_figure_db   = rx_noise_figure_db
+        self.agc_step_size        = agc_step_size
+        self.agc_target_power_db  = agc_target_power_db
+        self.agc_window           = agc_window
+        self.agc_max_gain         = agc_max_gain
+        self.symbol_rate_hz       = symbol_rate_hz
+        self.eirp_dbw             = eirp_dbw
+        self.fspl_db              = fspl_db
         self.rng = np.random.default_rng(random_seed)
 
         self.h = self.design_rrc_filter()
-
-        # Pre-compute noise budget (logged and used in add_noise)
         self._noise_budget = self._compute_noise_budget()
 
     # ── Noise budget ─────────────────────────────────────────────────────────
 
     def _compute_noise_budget(self) -> dict:
         """
-        Compute per-stage noise powers and combined SNR from physical parameters.
+        Derive per-stage noise powers and SNR from physical parameters.
 
-        Received signal power:
-          P_rx [dBW] = EIRP + G_rx - FSPL
-
-        LNA equivalent noise temperature:
+          P_rx  = EIRP + G_rx - FSPL
           T_lna = T0 * (10^(NF/10) - 1)
-
-        System noise temperature:
           T_sys = T_sky + T_lna
-
-        Noise power in bandwidth B:
-          N = k * T * B  →  N_dbw = 10*log10(k * T * B)
-
-        SNR:
-          SNR_db = P_rx_dbw - N_total_dbw
+          N     = k * T * B
+          SNR   = P_rx / N_total
         """
         B = self.symbol_rate_hz
 
-        # Received signal power
         p_rx_dbw = self.eirp_dbw + self.rx_antenna_gain_db - self.fspl_db
-        p_rx_w = 10.0 ** (p_rx_dbw / 10.0)
+        p_rx_w   = 10.0 ** (p_rx_dbw / 10.0)
 
-        # Sky noise
-        n_sky_w = _K * self.sky_noise_temp_k * B
+        n_sky_w  = _K * self.sky_noise_temp_k * B
 
-        # LNA noise temperature (referred to LNA input)
-        t_lna = _T0 * (10.0 ** (self.rx_noise_figure_db / 10.0) - 1.0)
-        n_lna_w = _K * t_lna * B
+        t_lna    = _T0 * (10.0 ** (self.rx_noise_figure_db / 10.0) - 1.0)
+        n_lna_w  = _K * t_lna * B
 
-        # Combined — independent sources add in power
         n_total_w = n_sky_w + n_lna_w
-        t_sys = self.sky_noise_temp_k + t_lna
+        t_sys     = self.sky_noise_temp_k + t_lna
 
-        snr_linear = p_rx_w / n_total_w
-        snr_db = 10.0 * np.log10(snr_linear)
+        snr_db = 10.0 * np.log10(p_rx_w / n_total_w)
 
         return {
             "p_rx_dbw":    p_rx_dbw,
@@ -135,18 +143,16 @@ class Receiver:
         """Effective received SNR derived from the link budget (dB)."""
         return self._noise_budget["snr_db"]
 
-    # ── Per-stage noise injection ─────────────────────────────────────────────
+    # ── Thermal noise injection ───────────────────────────────────────────────
 
     def _add_stage_noise(self, signal: np.ndarray, noise_power_w: float) -> np.ndarray:
         """
-        Add complex circular Gaussian noise with the given absolute power (watts).
-        The simulation signal is normalized (unit power), so we scale noise_power_w
-        relative to the measured signal power to preserve the correct SNR ratio.
+        Add complex circular Gaussian noise scaled to noise_power_w (watts).
+        Uses the ratio noise_power_w / p_rx_w to preserve the correct SNR
+        regardless of the simulation signal's absolute amplitude.
         """
         signal_power_sim = np.mean(np.abs(signal) ** 2)
         p_rx_w = 10.0 ** (self._noise_budget["p_rx_dbw"] / 10.0)
-
-        # noise_power relative to normalized signal = noise_power_w / p_rx_w * signal_power_sim
         noise_std = np.sqrt(noise_power_w / p_rx_w * signal_power_sim / 2.0)
         noise = noise_std * (
             self.rng.standard_normal(len(signal))
@@ -161,6 +167,61 @@ class Receiver:
     def add_lna_noise(self, signal: np.ndarray) -> np.ndarray:
         """Inject LNA thermal noise referred to the amplifier input."""
         return self._add_stage_noise(signal, self._noise_budget["n_lna_w"])
+
+    # ── Phase noise ───────────────────────────────────────────────────────────
+
+    def add_phase_noise(self, signal: np.ndarray) -> np.ndarray:
+        """
+        Apply LO phase noise as sample-by-sample phase rotation.
+
+        White-noise approximation: total rms phase = sqrt(L0 * phase_noise_bw_hz)
+        where L0 = 10^(phase_noise_dbc_hz / 10) and phase_noise_bw_hz is the
+        one-sided noise bandwidth.
+        """
+        L0_linear = 10.0 ** (self.phase_noise_dbc_hz / 10.0)
+        sigma_phi = np.sqrt(L0_linear * self.phase_noise_bw_hz)
+        phi = self.rng.standard_normal(len(signal)) * sigma_phi
+        return signal * np.exp(1j * phi)
+
+    # ── LNA gain ──────────────────────────────────────────────────────────────
+
+    def apply_lna_gain(self, signal: np.ndarray) -> np.ndarray:
+        """Apply LNA voltage gain = sqrt(lna_gain_linear)."""
+        return signal * np.sqrt(self.lna_gain_linear)
+
+    # ── AGC ───────────────────────────────────────────────────────────────────
+
+    def _apply_agc(self, symbols: np.ndarray) -> np.ndarray:
+        """
+        Feedback AGC with exponential power averaging.
+
+        Parameters (all tunable via constructor):
+          agc_step_size       : gain update rate per sample
+          agc_target_power_db : desired output power (dB)
+          agc_window          : averaging window length (samples)
+          agc_max_gain        : maximum linear power gain cap
+
+        Algorithm per sample:
+          pwr_est = EMA(|y|², alpha=1/window)
+          gain   += step_size * (target_pwr - pwr_est)
+          gain    = clip(gain, 0, sqrt(max_gain))   # amplitude gain
+        """
+        target_pwr   = 10.0 ** (self.agc_target_power_db / 10.0)
+        max_amp_gain = np.sqrt(self.agc_max_gain)
+        alpha        = 1.0 / self.agc_window
+
+        out     = np.empty_like(symbols)
+        gain    = 1.0
+        pwr_est = target_pwr   # warm-start at target to minimise initial transient
+
+        for n, x in enumerate(symbols):
+            y        = gain * x
+            out[n]   = y
+            pwr_est  = (1.0 - alpha) * pwr_est + alpha * (y.real ** 2 + y.imag ** 2)
+            gain    += self.agc_step_size * (target_pwr - pwr_est)
+            gain     = float(np.clip(gain, 0.0, max_amp_gain))
+
+        return out
 
     # ── RRC filter ───────────────────────────────────────────────────────────
 
@@ -210,7 +271,7 @@ class Receiver:
 
         I_idx = nearest(np.real(symbols))
         Q_idx = nearest(np.imag(symbols))
-        amp = np.array([-3, -1, 1, 3])
+        amp   = np.array([-3, -1, 1, 3])
 
         bits = np.empty(len(symbols) * 4, dtype=np.int32)
         for n in range(len(symbols)):
@@ -231,17 +292,24 @@ class Receiver:
     ) -> tuple[np.ndarray, np.ndarray]:
         """
         Full receive chain:
-          sky noise → LNA noise → matched filter → symbol sync → demodulation
+          sky noise → phase noise → LNA noise → LNA gain
+          → matched filter → symbol sync → AGC → demodulation
+
+        All thermal noise is added input-referred (before LNA gain) so that
+        the gain amplifies signal and noise equally, preserving SNR.
+        AGC normalises symbols to unit RMS power before hard decisions.
 
         Returns
         -------
-        recovered_symbols : complex downsampled symbols
+        recovered_symbols : complex downsampled symbols (AGC-normalised)
         recovered_bits    : demodulated bit array
         """
-        # Each noise stage adds its own independent contribution
-        signal = self.add_sky_noise(rx_samples)
-        signal = self.add_lna_noise(signal)
+        signal = self.add_sky_noise(rx_samples)   # antenna thermal noise
+        signal = self.add_phase_noise(signal)      # LO phase noise
+        signal = self.add_lna_noise(signal)        # LNA noise, input-referred
+        signal = self.apply_lna_gain(signal)       # LNA gain (amplifies all of the above)
         filtered = self.matched_filter(signal)
-        symbols = self.symbol_sync(filtered, num_symbols)
-        bits = self.qam16_demodulate(symbols)
+        symbols  = self.symbol_sync(filtered, num_symbols)
+        symbols  = self._apply_agc(symbols)        # restore unit RMS before decisions
+        bits     = self.qam16_demodulate(symbols)
         return symbols, bits

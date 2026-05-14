@@ -73,8 +73,6 @@ def run_simulation() -> None:
     rx = Receiver(
         modulation_order=MODULATION_ORDER,
         samples_per_symbol=SAMPLES_PER_SYMBOL,
-        rolloff=ROLLOFF,
-        filter_span_symbols=FILTER_SPAN,
         rx_antenna_gain_db=RX_ANTENNA_GAIN_DB,
         sky_noise_temp_k=SKY_NOISE_TEMP_K,
         rx_noise_figure_db=RX_NOISE_FIGURE_DB,
