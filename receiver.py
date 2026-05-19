@@ -9,11 +9,12 @@ Front-end chain (in order):
 All noise powers are derived from physical temperatures / noise figures.
 
 DSP chain (after front-end):
-  RRC matched filter → symbol sync → AGC → 16-QAM hard-decision demod
+  RRC matched filter → optional DC blocker → AGC → optional Bipolar ADC
+  → symbol sync → 16-QAM hard-decision demod
 """
 
 import numpy as np
-from scipy.signal import upfirdn
+from scipy.signal import upfirdn, ellip, lfilter
 
 _K  = 1.3806e-23   # Boltzmann constant (J/K)
 _T0 = 290.0        # ITU reference temperature (K)
@@ -72,6 +73,17 @@ class Receiver:
         symbol_rate_hz: float = 1e6,
         eirp_dbw: float = 22.435,
         fspl_db: float = 195.52,
+        # Optional DC Blocker (Simulink subsystem)
+        dc_block: bool = False,
+        sample_time: float = 0.004,
+        dc_blocker_bandwidth: float = 0.0005,
+        dc_blocker_order: int = 3,
+        dc_blocker_passband_ripple_db: float = 0.1,
+        dc_blocker_stopband_atten_db: float = 60.0,
+        # Optional Bipolar ADC (Simulink subsystem)
+        adc_enabled: bool = False,
+        adc_bits: int = 16,
+        adc_full_scale: float = 1.1,
         random_seed: int | None = None,
     ):
         self.M = modulation_order
@@ -94,6 +106,20 @@ class Receiver:
         self.symbol_rate_hz       = symbol_rate_hz
         self.eirp_dbw             = eirp_dbw
         self.fspl_db              = fspl_db
+
+        # Simulink optional DC Blocker subsystem parameters
+        self.dc_block                      = dc_block
+        self.sample_time                   = sample_time
+        self.dc_blocker_bandwidth          = dc_blocker_bandwidth
+        self.dc_blocker_order              = dc_blocker_order
+        self.dc_blocker_passband_ripple_db = dc_blocker_passband_ripple_db
+        self.dc_blocker_stopband_atten_db  = dc_blocker_stopband_atten_db
+
+        # Simulink optional Bipolar ADC subsystem parameters
+        self.adc_enabled    = adc_enabled
+        self.adc_bits       = adc_bits
+        self.adc_full_scale = adc_full_scale
+
         self.rng = np.random.default_rng(random_seed)
 
         self.h = self.design_rrc_filter()
@@ -223,6 +249,86 @@ class Receiver:
 
         return out
 
+    # ── Optional DC Blocker (Simulink subsystem) ─────────────────────────────
+
+    def design_dc_blocker_lpf(self) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Elliptic IIR lowpass used to estimate the slow DC component.
+
+        Wn is interpreted as normalized digital cutoff in scipy.signal.ellip,
+        where 1.0 corresponds to the Nyquist frequency.
+        """
+        b, a = ellip(
+            N=self.dc_blocker_order,
+            rp=self.dc_blocker_passband_ripple_db,
+            rs=self.dc_blocker_stopband_atten_db,
+            Wn=self.dc_blocker_bandwidth,
+            btype="low",
+            output="ba",
+        )
+        return b, a
+
+    def dc_blocker_iir(self, x: np.ndarray) -> np.ndarray:
+        """Estimate slow DC offset with a lowpass IIR and subtract it."""
+        if len(x) == 0:
+            return x
+
+        b, a = self.design_dc_blocker_lpf()
+        dc_estimate = lfilter(b, a, x)
+        return x - dc_estimate
+
+    def optional_dc_blocker(self, x: np.ndarray) -> np.ndarray:
+        """
+        Simulink optional DC Blocker switch:
+
+            if paramRFSatLink.DCBlock > 0:
+                output = DCBlocker(input)
+            else:
+                output = input
+        """
+        if self.dc_block:
+            return self.dc_blocker_iir(x)
+        return x
+
+    # ── Optional Bipolar ADC (Simulink subsystem) ────────────────────────────
+
+    def bipolar_adc(self, x: np.ndarray) -> np.ndarray:
+        """
+        Bipolar uniform quantizer over [-adc_full_scale, +adc_full_scale].
+
+        Complex inputs have I and Q quantized independently. Values outside
+        the full-scale range are clipped before quantization.
+
+            levels = 2 ** adc_bits
+            step   = 2 * adc_full_scale / (levels - 1)
+        """
+        if len(x) == 0:
+            return x
+
+        levels = 2 ** self.adc_bits
+        step   = 2.0 * self.adc_full_scale / (levels - 1)
+
+        def quantize_real(a: np.ndarray) -> np.ndarray:
+            a_clip = np.clip(a, -self.adc_full_scale, self.adc_full_scale)
+            return np.round((a_clip + self.adc_full_scale) / step) * step - self.adc_full_scale
+
+        if np.iscomplexobj(x):
+            return quantize_real(x.real) + 1j * quantize_real(x.imag)
+        return quantize_real(x)
+
+    def optional_bipolar_adc(self, x: np.ndarray) -> np.ndarray:
+        """
+        Simulink optional Bipolar ADC switch:
+
+            if paramRFSatLink.ADC ~= 0:
+                output = BipolarADC(input)
+            else:
+                output = input
+        """
+        if self.adc_enabled:
+            return self.bipolar_adc(x)
+        return x
+
     # ── RRC filter ───────────────────────────────────────────────────────────
 
     def design_rrc_filter(self) -> np.ndarray:
@@ -291,25 +397,30 @@ class Receiver:
         self, rx_samples: np.ndarray, num_symbols: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Full receive chain:
+        Full receive chain (Simulink-aligned order):
           sky noise → phase noise → LNA noise → LNA gain
-          → matched filter → symbol sync → AGC → demodulation
+          → RRC matched filter → optional DC blocker → AGC
+          → optional Bipolar ADC → symbol sync → 16-QAM demodulation
 
         All thermal noise is added input-referred (before LNA gain) so that
         the gain amplifies signal and noise equally, preserving SNR.
-        AGC normalises symbols to unit RMS power before hard decisions.
+        The DC blocker (when enabled) removes residual DC after the matched
+        filter; the AGC then normalises power; the optional ADC quantizes
+        the AGC-scaled stream before symbol decisions.
 
         Returns
         -------
         recovered_symbols : complex downsampled symbols (AGC-normalised)
         recovered_bits    : demodulated bit array
         """
-        signal = self.add_sky_noise(rx_samples)   # antenna thermal noise
-        signal = self.add_phase_noise(signal)      # LO phase noise
-        signal = self.add_lna_noise(signal)        # LNA noise, input-referred
-        signal = self.apply_lna_gain(signal)       # LNA gain (amplifies all of the above)
-        filtered = self.matched_filter(signal)
+        signal   = self.add_sky_noise(rx_samples)         # antenna thermal noise
+        signal   = self.add_phase_noise(signal)           # LO phase noise
+        signal   = self.add_lna_noise(signal)             # LNA noise, input-referred
+        signal   = self.apply_lna_gain(signal)            # LNA gain
+        filtered = self.matched_filter(signal)            # RRC √Rx filter
+        filtered = self.optional_dc_blocker(filtered)     # Simulink DC Blocker subsystem
+        filtered = self._apply_agc(filtered)              # AGC on filtered samples
+        filtered = self.optional_bipolar_adc(filtered)    # Simulink Bipolar ADC subsystem
         symbols  = self.symbol_sync(filtered, num_symbols)
-        symbols  = self._apply_agc(symbols)        # restore unit RMS before decisions
         bits     = self.qam16_demodulate(symbols)
         return symbols, bits

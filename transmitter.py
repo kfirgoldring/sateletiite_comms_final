@@ -30,8 +30,8 @@ class Transmitter:
         self,
         modulation_order: int = 16,
         samples_per_symbol: int = 4,
-        rolloff: float = 0.25,
-        filter_span_symbols: int = 10,
+        rolloff: float = 0.3,
+        filter_span_symbols: int = 6,
         tx_power_dbw: float = 10.0,        # 10 dBW = 10 W typical small-sat
         tx_antenna_gain_db: float = 12.435, # satellite dish gain (dBi)
         random_seed: int | None = None,

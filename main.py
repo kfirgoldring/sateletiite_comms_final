@@ -42,6 +42,20 @@ APPLY_PHASE        = False
 RX_ANTENNA_GAIN_DB = 45.0      # ground dish gain (dBi), ~3.5 m dish at 4 GHz
 SKY_NOISE_TEMP_K   = 50.0      # antenna noise temp: cosmic + atmosphere (K)
 RX_NOISE_FIGURE_DB = 1.5       # LNA noise figure (dB)
+
+# ── Optional DC Blocker (Simulink subsystem) ──────────────────────────────────
+DC_BLOCK                      = False   # matches Simulink screenshot default
+SAMPLE_TIME                   = 0.004   # rfSatSourceSampleTime * samplesPerSymbol
+DC_BLOCKER_BANDWIDTH          = 0.0005  # normalized digital cutoff (1.0 = Nyquist)
+DC_BLOCKER_ORDER              = 3
+DC_BLOCKER_PASSBAND_RIPPLE_DB = 0.1
+DC_BLOCKER_STOPBAND_ATTEN_DB  = 60.0
+DC_OFFSET                     = 0.05 + 0.03j   # test injection before receiver
+
+# ── Optional Bipolar ADC (Simulink subsystem) ─────────────────────────────────
+ADC_ENABLED    = False
+ADC_BITS       = 16
+ADC_FULL_SCALE = 1.1
 # ─────────────────────────────────────────────────────────────────────────────
 
 SAMPLE_RATE_HZ = SYMBOL_RATE_HZ * SAMPLES_PER_SYMBOL
@@ -79,6 +93,15 @@ def run_simulation() -> None:
         symbol_rate_hz=SYMBOL_RATE_HZ,
         eirp_dbw=tx.eirp_dbw,      # link budget wired from transmitter
         fspl_db=ch.fspl_db,        # link budget wired from channel
+        dc_block=DC_BLOCK,
+        sample_time=SAMPLE_TIME,
+        dc_blocker_bandwidth=DC_BLOCKER_BANDWIDTH,
+        dc_blocker_order=DC_BLOCKER_ORDER,
+        dc_blocker_passband_ripple_db=DC_BLOCKER_PASSBAND_RIPPLE_DB,
+        dc_blocker_stopband_atten_db=DC_BLOCKER_STOPBAND_ATTEN_DB,
+        adc_enabled=ADC_ENABLED,
+        adc_bits=ADC_BITS,
+        adc_full_scale=ADC_FULL_SCALE,
         random_seed=7,
     )
 
@@ -87,6 +110,7 @@ def run_simulation() -> None:
     # ── Run chain ────────────────────────────────────────────────────────────
     bits, tx_symbols, tx_samples = tx.transmit(NUM_SYMBOLS)
     rx_samples = ch.transmit(tx_samples)
+    rx_samples = rx_samples + DC_OFFSET   # exercise the optional DC Blocker
     rx_symbols, rx_bits = rx.receive(rx_samples, NUM_SYMBOLS)
     ber = rx.calculate_ber(bits, rx_bits)
 
