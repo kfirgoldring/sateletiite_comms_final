@@ -1,0 +1,5 @@
+# 16-QAM GEO downlink simulation — runtime dependencies
+# (tkinter ships with CPython and is not installable via pip)
+numpy>=2.0
+scipy>=1.13
+matplotlib>=3.8

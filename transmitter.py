@@ -34,6 +34,13 @@ class Transmitter:
         filter_span_symbols: int = 10,
         tx_power_dbw: float = 10.0,        # 10 dBW = 10 W typical small-sat
         tx_antenna_gain_db: float = 12.435, # satellite dish gain (dBi)
+        # HPA (Saleh / TWTA model)
+        hpa_enable: bool = True,
+        hpa_backoff_db: float = 30.0,       # input back-off (30 dB ≈ negligible)
+        hpa_alpha_a: float = 2.1587,        # Saleh AM/AM α_a
+        hpa_beta_a: float = 1.1517,         # Saleh AM/AM β_a
+        hpa_alpha_phi: float = 4.0033,      # Saleh AM/PM α_φ (rad)
+        hpa_beta_phi: float = 9.1040,       # Saleh AM/PM β_φ
         random_seed: int | None = None,
     ):
         self.M = modulation_order
@@ -42,6 +49,12 @@ class Transmitter:
         self.span = filter_span_symbols
         self.tx_power_dbw = tx_power_dbw
         self.tx_antenna_gain_db = tx_antenna_gain_db
+        self.hpa_enable = hpa_enable
+        self.hpa_backoff_db = hpa_backoff_db
+        self.hpa_alpha_a = hpa_alpha_a
+        self.hpa_beta_a = hpa_beta_a
+        self.hpa_alpha_phi = hpa_alpha_phi
+        self.hpa_beta_phi = hpa_beta_phi
         self.rng = np.random.default_rng(random_seed)
 
         self.bits_per_symbol = int(np.log2(self.M))
@@ -94,6 +107,45 @@ class Transmitter:
         """Upsample by sps and apply RRC transmit filter."""
         return upfirdn(self.h, symbols, up=self.sps)
 
+    def apply_hpa(self, signal: np.ndarray) -> np.ndarray:
+        """
+        High-power-amplifier nonlinearity (Saleh / TWTA model).
+
+        AM/AM : A(r)   = α_a·r / (1 + β_a·r²)
+        AM/PM : Φ(r)   = α_φ·r² / (1 + β_φ·r²)        [rad]
+
+        The input back-off (IBO) sets how hard the amplifier is driven. The Saleh
+        AM/AM saturates at input amplitude r_sat = 1/√β_a (input power 1/β_a), so
+        the signal is scaled so its average input power sits IBO dB below that:
+
+            P_in,avg = (1/β_a) · 10^(-IBO/10)
+
+        At 30 dB back-off the signal is far below saturation → negligible AM/AM and
+        AM/PM. The output is renormalised to the input's average power so only the
+        distortion *shape* (not absolute level) propagates downstream.
+        """
+        if not self.hpa_enable:
+            return signal
+
+        p_in = np.mean(np.abs(signal) ** 2)
+        if p_in == 0.0:
+            return signal
+
+        x = signal / np.sqrt(p_in)                       # unit average power
+        p_sat_in = 1.0 / self.hpa_beta_a                 # saturation input power
+        scale_in = np.sqrt(p_sat_in * 10.0 ** (-self.hpa_backoff_db / 10.0))
+        x = x * scale_in                                 # set operating point
+
+        r = np.abs(x)
+        amp = self.hpa_alpha_a * r / (1.0 + self.hpa_beta_a * r ** 2)
+        phi = self.hpa_alpha_phi * r ** 2 / (1.0 + self.hpa_beta_phi * r ** 2)
+        y = amp * np.exp(1j * (np.angle(x) + phi))
+
+        p_out = np.mean(np.abs(y) ** 2)
+        if p_out > 0.0:
+            y = y / np.sqrt(p_out) * np.sqrt(p_in)       # restore original power
+        return y
+
     def transmit(
         self, num_symbols: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -102,10 +154,11 @@ class Transmitter:
         -------
         bits       : transmitted bits
         symbols    : normalized complex 16-QAM symbols
-        tx_samples : pulse-shaped baseband waveform (unit-power normalized)
+        tx_samples : pulse-shaped + HPA-amplified baseband waveform
         """
         num_bits = num_symbols * self.bits_per_symbol
         bits = self.generate_bits(num_bits)
         symbols = self.qam16_modulate(bits)
         tx_samples = self.pulse_shape(symbols)
+        tx_samples = self.apply_hpa(tx_samples)
         return bits, symbols, tx_samples
