@@ -52,6 +52,7 @@ class Receiver:
         samples_per_symbol: int = 4,
         rolloff: float = 0.3,
         filter_span_symbols: int = 6,
+        tx_filter_span_symbols: int | None = None,
         # Antenna
         rx_antenna_gain_db: float = 45.0,
         # Antenna noise
@@ -78,6 +79,12 @@ class Receiver:
         self.sps = samples_per_symbol
         self.rolloff = rolloff
         self.span = filter_span_symbols
+        # Transmit-filter span for correct cascade group delay. Defaults to the
+        # receiver's own span (matched-filter assumption) when not specified.
+        self.tx_span = (
+            tx_filter_span_symbols if tx_filter_span_symbols is not None
+            else filter_span_symbols
+        )
         self.bits_per_symbol = int(np.log2(self.M))
 
         self.rx_antenna_gain_db   = rx_antenna_gain_db
@@ -124,15 +131,19 @@ class Receiver:
         n_total_w = n_sky_w + n_lna_w
         t_sys     = self.sky_noise_temp_k + t_lna
 
-        snr_db = 10.0 * np.log10(p_rx_w / n_total_w)
+        # Zero-noise case (e.g. noise temperature set to 0 K): SNR is infinite.
+        def _db(p: float) -> float:
+            return 10.0 * np.log10(p) if p > 0.0 else float("-inf")
+
+        snr_db = float("inf") if n_total_w == 0.0 else 10.0 * np.log10(p_rx_w / n_total_w)
 
         return {
             "p_rx_dbw":    p_rx_dbw,
             "t_lna_k":     t_lna,
             "t_sys_k":     t_sys,
-            "n_sky_dbw":   10.0 * np.log10(n_sky_w),
-            "n_lna_dbw":   10.0 * np.log10(n_lna_w),
-            "n_total_dbw": 10.0 * np.log10(n_total_w),
+            "n_sky_dbw":   _db(n_sky_w),
+            "n_lna_dbw":   _db(n_lna_w),
+            "n_total_dbw": _db(n_total_w),
             "snr_db":      snr_db,
             "n_sky_w":     n_sky_w,
             "n_lna_w":     n_lna_w,
@@ -193,32 +204,41 @@ class Receiver:
 
     def _apply_agc(self, symbols: np.ndarray) -> np.ndarray:
         """
-        Feedback AGC with exponential power averaging.
+        Feedback AGC with an acquisition phase + log-domain (multiplicative)
+        tracking. Robust to any input level — including large front-end gain
+        such as the LNA's ×1000 — which a purely additive loop cannot handle.
 
         Parameters (all tunable via constructor):
-          agc_step_size       : gain update rate per sample
+          agc_step_size       : loop gain (fraction of the dB error applied/sample)
           agc_target_power_db : desired output power (dB)
           agc_window          : averaging window length (samples)
           agc_max_gain        : maximum linear power gain cap
 
-        Algorithm per sample:
+        Acquisition:
+          gain0 = sqrt(target_pwr / mean(|x[:window]|²))   # coarse lock
+        Tracking (per sample):
           pwr_est = EMA(|y|², alpha=1/window)
-          gain   += step_size * (target_pwr - pwr_est)
-          gain    = clip(gain, 0, sqrt(max_gain))   # amplitude gain
+          gain   *= (target_pwr / pwr_est) ** (step_size / 2)   # geometric trim
+          gain    = clip(gain, 0, sqrt(max_gain))               # amplitude gain
         """
+        eps          = 1e-30
         target_pwr   = 10.0 ** (self.agc_target_power_db / 10.0)
         max_amp_gain = np.sqrt(self.agc_max_gain)
         alpha        = 1.0 / self.agc_window
 
-        out     = np.empty_like(symbols)
-        gain    = 1.0
-        pwr_est = target_pwr   # warm-start at target to minimise initial transient
+        # ── Acquisition: coarse gain from the first window's average power ──────
+        n0   = min(self.agc_window, len(symbols))
+        pwr0 = float(np.mean(np.abs(symbols[:n0]) ** 2)) + eps
+        gain = float(np.clip(np.sqrt(target_pwr / pwr0), 0.0, max_amp_gain))
 
+        # ── Tracking ──────────────────────────────────────────────────────────
+        out     = np.empty_like(symbols)
+        pwr_est = target_pwr   # warm-start at target to minimise the transient
         for n, x in enumerate(symbols):
             y        = gain * x
             out[n]   = y
             pwr_est  = (1.0 - alpha) * pwr_est + alpha * (y.real ** 2 + y.imag ** 2)
-            gain    += self.agc_step_size * (target_pwr - pwr_est)
+            gain    *= (target_pwr / (pwr_est + eps)) ** (0.5 * self.agc_step_size)
             gain     = float(np.clip(gain, 0.0, max_amp_gain))
 
         return out
@@ -255,10 +275,15 @@ class Receiver:
     def symbol_sync(self, filtered_samples: np.ndarray, num_symbols: int) -> np.ndarray:
         """
         Downsample assuming perfect timing.
-        Start offset = 2 × single-filter group delay to align Tx+Rx cascade peak.
+
+        The cascade group delay is the sum of the Tx and Rx filter delays:
+          delay = (tx_span·sps)//2 + (rx_span·sps)//2
+        These differ when the Tx/Rx RRC filters are mismatched, so both spans
+        must be accounted for to sample at the correct symbol instants.
         """
-        filter_length = self.span * self.sps + 1
-        total_delay = 2 * ((filter_length - 1) // 2)
+        tx_delay = (self.tx_span * self.sps) // 2
+        rx_delay = (self.span * self.sps) // 2
+        total_delay = tx_delay + rx_delay
         symbols = filtered_samples[total_delay : total_delay + num_symbols * self.sps : self.sps]
         return symbols
 
