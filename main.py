@@ -41,6 +41,7 @@ class SimConfig:
 
     # General
     num_symbols: int = 100_000
+    num_simulations: int = 10            # independent runs averaged for each BER point
     modulation_order: int = 16
 
     # Transmitter
@@ -90,11 +91,14 @@ class SimConfig:
 
 
 # ── Chain ──────────────────────────────────────────────────────────────────────
-def run_chain(cfg: SimConfig, noise_temp_k: float | None = None) -> dict:
+def run_chain(cfg: SimConfig, noise_temp_k: float | None = None,
+              seed_tx: int = 42, seed_rx: int = 7) -> dict:
     """
     Build the Tx → channel → Rx chain from a SimConfig and run one block of
     cfg.num_symbols symbols. `noise_temp_k` overrides cfg.sky_noise_temp_k (used
-    by the sweep). Returns all intermediate signals plus BER and link budget.
+    by the sweep); seed_tx/seed_rx vary the data and noise realizations across
+    averaged runs. Returns all intermediate signals plus BER, error/bit counts,
+    and link budget.
     """
     if noise_temp_k is None:
         noise_temp_k = cfg.sky_noise_temp_k
@@ -112,7 +116,7 @@ def run_chain(cfg: SimConfig, noise_temp_k: float | None = None) -> dict:
         tx_antenna_gain_db=tx_gain,
         hpa_enable=cfg.hpa_enable,
         hpa_backoff_db=cfg.hpa_backoff_db,
-        random_seed=42,
+        random_seed=seed_tx,
     )
     ch = SatelliteChannel(
         carrier_freq_hz=cfg.carrier_freq_hz,
@@ -144,15 +148,20 @@ def run_chain(cfg: SimConfig, noise_temp_k: float | None = None) -> dict:
         symbol_rate_hz=cfg.symbol_rate_hz,
         eirp_dbw=tx.eirp_dbw,
         fspl_db=ch.fspl_db,
-        random_seed=7,
+        random_seed=seed_rx,
     )
 
     bits, tx_symbols, tx_samples = tx.transmit(cfg.num_symbols)
     rx_samples = ch.transmit(tx_samples)
     rx_symbols, rx_bits = rx.receive(rx_samples, cfg.num_symbols)
-    ber = rx.calculate_ber(bits, rx_bits)
+    n = min(len(bits), len(rx_bits))
+    n_errors = int(np.sum(bits[:n] != rx_bits[:n]))
+    n_bits = n
+    ber = n_errors / n_bits if n_bits else float("nan")
 
     return {
+        "n_errors": n_errors,
+        "n_bits": n_bits,
         "cfg": cfg,
         "noise_temp_k": noise_temp_k,
         "sample_rate_hz": sample_rate,
@@ -163,6 +172,30 @@ def run_chain(cfg: SimConfig, noise_temp_k: float | None = None) -> dict:
         "rx_samples": rx_samples, "rx_symbols": rx_symbols, "rx_bits": rx_bits,
         "ber": ber, "snr_db": rx.snr_db, "nb": rx._noise_budget,
     }
+
+
+def simulate(cfg: SimConfig, noise_temp_k: float | None = None) -> dict:
+    """
+    Run cfg.num_simulations independent realizations (different data/noise seeds)
+    and aggregate the BER over all of them — total errors / total bits — for a
+    statistically reliable estimate of small BERs. Returns the last run's result
+    dict with the aggregate BER and cumulative error/bit counts substituted in
+    (its signals are kept for the constellation/spectrum plots).
+    """
+    n_sims = max(1, int(cfg.num_simulations))
+    total_err = 0
+    total_bits = 0
+    last = None
+    for i in range(n_sims):
+        res = run_chain(cfg, noise_temp_k, seed_tx=42 + i, seed_rx=7 + i)
+        total_err += res["n_errors"]
+        total_bits += res["n_bits"]
+        last = res
+    last["n_errors"] = total_err
+    last["n_bits"] = total_bits
+    last["num_simulations"] = n_sims
+    last["ber"] = total_err / total_bits if total_bits else float("nan")
+    return last
 
 
 def link_budget_str(res: dict) -> str:
@@ -200,6 +233,8 @@ def link_budget_str(res: dict) -> str:
         f"    System noise temp    : {res['noise_temp_k']:.1f} K  →  {nb['n_total_dbw']:+.2f} dBW",
         "=" * 48,
         f"  Effective SNR          : {snr_s}",
+        f"  Simulations averaged   : {res.get('num_simulations', 1)}"
+        f"  ({res.get('n_errors', 0)} errors / {res.get('n_bits', 0)} bits)",
         f"  BER                    : {res['ber']:.2e}",
         "=" * 48,
     ]
@@ -266,7 +301,7 @@ def run_sweep(cfg: SimConfig, temps_k: np.ndarray) -> dict:
     bers = np.empty(len(temps_k))
     snrs = np.empty(len(temps_k))
     for i, t in enumerate(temps_k):
-        res = run_chain(cfg, float(t))
+        res = simulate(cfg, float(t))
         bers[i] = res["ber"]
         snrs[i] = res["snr_db"]
     return {"temps_k": np.asarray(temps_k, float), "bers": bers, "snrs": snrs}
@@ -300,7 +335,7 @@ def main() -> None:
     cfg = SimConfig()
 
     for temp in (0, 20, 290):
-        res = run_chain(cfg, float(temp))
+        res = simulate(cfg, float(temp))
         print(link_budget_str(res))
         fig = make_run_figure(res)
         path = f"constellation_T{temp}K.png"

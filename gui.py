@@ -44,6 +44,7 @@ TX_FIELDS = [
     ("tx_filter_span",     "RRC filter span (symbols)",     int),
     ("symbol_rate_hz",     "Symbol rate (Hz)",              float),
     ("num_symbols",        "Number of symbols",             int),
+    ("num_simulations",    "Number of simulations (avg)",   int),
     ("modulation_order",   "Modulation order (M-QAM)",      int),
     ("hpa_enable",         "HPA enable (Saleh/TWTA)",       bool),
     ("hpa_backoff_db",     "HPA input back-off (dB)",       float),
@@ -188,7 +189,7 @@ class SimGUI:
 
     def on_run(self):
         self._run_async(
-            compute_fn=lambda cfg: main.run_chain(cfg),
+            compute_fn=lambda cfg: main.simulate(cfg),
             build_fn=self._show_run,
             busy_msg="Running simulation…",
         )
