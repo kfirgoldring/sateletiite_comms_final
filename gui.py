@@ -213,12 +213,15 @@ class SimGUI:
 
     # ── Result windows ───────────────────────────────────────────────────────
     def _show_run(self, res):
-        fig = main.make_run_figure(res)
-        win = self._figure_window(fig, "Constellation & Spectrum")
+        # Received constellation (with link-budget text), spectrum, and HPA before/after
+        win = self._figure_window(main.make_constellation_figure(res), "Rx Constellation")
         txt = tk.Text(win, height=14, width=60, font=("Consolas", 9))
         txt.insert("1.0", main.link_budget_str(res))
         txt.config(state="disabled")
         txt.pack(side="bottom", fill="x", padx=4, pady=4)
+
+        self._figure_window(main.make_spectrum_figure(res), "Tx / Rx Spectrum")
+        self._figure_window(main.make_hpa_constellation_figure(res), "Constellation Before / After HPA")
 
     def _show_sweep(self, sweep):
         fig = main.make_sweep_figure(sweep)
