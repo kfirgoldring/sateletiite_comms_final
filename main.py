@@ -79,6 +79,18 @@ class SimConfig:
     phase_noise_dbc_hz: float = -100.0
     phase_noise_offset_hz: float = 100.0
     phase_noise_bw_hz: float = 2e5
+    # Optional DC offset impairment + DC Blocker subsystem (default: off / None)
+    dc_offset: complex = 0.0              # I/Q DC offset injected before the Rx
+    dc_block: bool = False                # enable DC Blocker (Simulink subsystem)
+    sample_time: float = 0.004
+    dc_blocker_bandwidth: float = 0.0005
+    dc_blocker_order: int = 3
+    dc_blocker_passband_ripple_db: float = 0.1
+    dc_blocker_stopband_atten_db: float = 60.0
+    # Optional Bipolar ADC subsystem (default: off)
+    adc_enabled: bool = False
+    adc_bits: int = 16
+    adc_full_scale: float = 1.1
 
     def tx_antenna_gain_db(self) -> float:
         return dish_gain_db(self.tx_antenna_diam_m, self.carrier_freq_hz, self.tx_aperture_eff)
@@ -148,11 +160,28 @@ def run_chain(cfg: SimConfig, noise_temp_k: float | None = None,
         symbol_rate_hz=cfg.symbol_rate_hz,
         eirp_dbw=tx.eirp_dbw,
         fspl_db=ch.fspl_db,
+        dc_block=cfg.dc_block,
+        sample_time=cfg.sample_time,
+        dc_blocker_bandwidth=cfg.dc_blocker_bandwidth,
+        dc_blocker_order=cfg.dc_blocker_order,
+        dc_blocker_passband_ripple_db=cfg.dc_blocker_passband_ripple_db,
+        dc_blocker_stopband_atten_db=cfg.dc_blocker_stopband_atten_db,
+        adc_enabled=cfg.adc_enabled,
+        adc_bits=cfg.adc_bits,
+        adc_full_scale=cfg.adc_full_scale,
         random_seed=seed_rx,
     )
 
-    bits, tx_symbols, tx_samples = tx.transmit(cfg.num_symbols)
+    # Transmit chain, capturing the pre-HPA waveform for the HPA constellation plot
+    num_bits = cfg.num_symbols * tx.bits_per_symbol
+    bits = tx.generate_bits(num_bits)
+    tx_symbols = tx.qam16_modulate(bits)
+    tx_pre_hpa = tx.pulse_shape(tx_symbols)
+    tx_samples = tx.apply_hpa(tx_pre_hpa)
+
     rx_samples = ch.transmit(tx_samples)
+    if cfg.dc_offset:
+        rx_samples = rx_samples + cfg.dc_offset   # I/Q DC offset impairment
     rx_symbols, rx_bits = rx.receive(rx_samples, cfg.num_symbols)
     n = min(len(bits), len(rx_bits))
     n_errors = int(np.sum(bits[:n] != rx_bits[:n]))
@@ -162,6 +191,7 @@ def run_chain(cfg: SimConfig, noise_temp_k: float | None = None,
     return {
         "n_errors": n_errors,
         "n_bits": n_bits,
+        "tx_pre_hpa": tx_pre_hpa,
         "cfg": cfg,
         "noise_temp_k": noise_temp_k,
         "sample_rate_hz": sample_rate,
@@ -242,56 +272,100 @@ def link_budget_str(res: dict) -> str:
 
 
 # ── Figures ────────────────────────────────────────────────────────────────────
-def make_run_figure(res: dict):
-    """Build (do not save) the 2×2 figure: Tx/Rx constellations + Tx/Rx spectra."""
-    tx_symbols, rx_symbols = res["tx_symbols"], res["rx_symbols"]
-    tx_samples, rx_samples = res["tx_samples"], res["rx_samples"]
+def _ideal_16qam() -> np.ndarray:
+    """The 16 ideal Gray-16-QAM constellation points (unit average energy)."""
+    lv = np.array([-3.0, -1.0, 1.0, 3.0]) / np.sqrt(10.0)
+    return np.array([a + 1j * b for a in lv for b in lv])
+
+
+def _symbol_points(samples: np.ndarray, sps: int, span: int, num: int) -> np.ndarray:
+    """Sample a pulse-shaped waveform at the symbol instants (RRC group delay)."""
+    gd = (span * sps) // 2
+    return samples[gd: gd + num * sps: sps]
+
+
+def _welch_db(samples: np.ndarray, fs: float):
+    """Two-sided Welch PSD in dB/Hz; frequency axis in kHz."""
+    nperseg = min(1024, max(64, len(samples) // 4))
+    f, psd = welch(samples, fs=fs, nperseg=nperseg, return_onesided=False)
+    return np.fft.fftshift(f) / 1e3, 10.0 * np.log10(np.fft.fftshift(psd) + 1e-30)
+
+
+def make_spectrum_figure(res: dict):
+    """One figure with the Tx and Rx power spectra (Welch PSD) side by side."""
     fs = res["sample_rate_hz"]
-    n_tx = min(MAX_PLOT_SYMS, len(tx_symbols))
+    f_tx, psd_tx = _welch_db(res["tx_samples"], fs)
+    f_rx, psd_rx = _welch_db(res["rx_samples"], fs)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig.suptitle("Tx / Rx Power Spectrum", fontsize=13)
+
+    axes[0].plot(f_tx, psd_tx, color="steelblue", linewidth=0.9)
+    axes[0].set_title("Tx Spectrum")
+    axes[1].plot(f_rx, psd_rx, color="tomato", linewidth=0.9)
+    axes[1].set_title("Rx Spectrum")
+    for ax in axes:
+        ax.set_xlabel("Frequency (kHz)"); ax.set_ylabel("PSD (dB/Hz)")
+        ax.grid(True, linestyle="--", alpha=0.5)
+
+    fig.tight_layout()
+    return fig
+
+
+def make_constellation_figure(res: dict):
+    """
+    One figure: the received (end-to-end) constellation for this noise level,
+    with the ideal 16-QAM reference points overlaid.
+    """
+    rx_symbols = res["rx_symbols"]
     n_rx = min(MAX_PLOT_SYMS, len(rx_symbols))
-
     snr_title = "∞" if np.isinf(res["snr_db"]) else f"{res['snr_db']:.1f} dB"
-    fig, axes = plt.subplots(2, 2, figsize=(13, 10))
-    fig.suptitle(
-        f"16-QAM GEO Downlink  |  noise temperature = {res['noise_temp_k']:.0f} K  |  "
-        f"SNR = {snr_title}  |  BER = {res['ber']:.1e}",
-        fontsize=13,
-    )
 
-    ax = axes[0, 0]
-    ax.scatter(np.real(tx_symbols[:n_tx]), np.imag(tx_symbols[:n_tx]),
-               s=8, alpha=0.4, color="steelblue")
-    ax.set_title("Tx Constellation (satellite)")
-    ax.set_xlabel("In-phase (I)"); ax.set_ylabel("Quadrature (Q)")
-    ax.set_aspect("equal"); ax.grid(True, linestyle="--", alpha=0.5)
-
-    ax = axes[0, 1]
+    fig, ax = plt.subplots(figsize=(6.5, 6.5))
     ax.scatter(np.real(rx_symbols[:n_rx]), np.imag(rx_symbols[:n_rx]),
-               s=8, alpha=0.4, color="tomato")
-    ax.set_title("Rx Constellation (ground station)")
+               s=8, alpha=0.4, color="tomato", label="received")
+    ideal = _ideal_16qam()
+    ax.scatter(np.real(ideal), np.imag(ideal), s=70, marker="+",
+               color="black", linewidths=1.5, label="ideal 16-QAM")
+    ax.set_title(f"Rx Constellation  |  T = {res['noise_temp_k']:.0f} K  |  "
+                 f"SNR = {snr_title}  |  BER = {res['ber']:.1e}")
     ax.set_xlabel("In-phase (I)"); ax.set_ylabel("Quadrature (Q)")
     ax.set_aspect("equal"); ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(loc="upper right", fontsize=8)
+    fig.tight_layout()
+    return fig
 
-    nperseg = min(1024, max(64, len(tx_samples) // 4))
 
-    f_tx, psd_tx = welch(tx_samples, fs=fs, nperseg=nperseg, return_onesided=False)
-    f_tx = np.fft.fftshift(f_tx) / 1e3
-    psd_tx_db = 10.0 * np.log10(np.fft.fftshift(psd_tx) + 1e-30)
-    ax = axes[1, 0]
-    ax.plot(f_tx, psd_tx_db, color="steelblue", linewidth=0.9)
-    ax.set_title("Tx Spectrum")
-    ax.set_xlabel("Frequency (kHz)"); ax.set_ylabel("PSD (dB/Hz)")
-    ax.grid(True, linestyle="--", alpha=0.5)
+def make_hpa_constellation_figure(res: dict, backoff_db: float = 7.0):
+    """
+    One figure: the RRC-filtered constellation sampled at symbol instants, with
+    the signal before and after the HPA overlaid on the same axes (shows AM/AM
+    compression + AM/PM rotation). The HPA output is (re)computed at backoff_db,
+    so the nonlinearity is visible regardless of the link's operating back-off.
+    """
+    cfg = res["cfg"]
+    num = min(MAX_PLOT_SYMS, cfg.num_symbols)
+    sps, span = cfg.samples_per_symbol, cfg.tx_filter_span
 
-    f_rx, psd_rx = welch(rx_samples, fs=fs, nperseg=nperseg, return_onesided=False)
-    f_rx = np.fft.fftshift(f_rx) / 1e3
-    psd_rx_db = 10.0 * np.log10(np.fft.fftshift(psd_rx) + 1e-30)
-    ax = axes[1, 1]
-    ax.plot(f_rx, psd_rx_db, color="tomato", linewidth=0.9)
-    ax.set_title("Rx Spectrum")
-    ax.set_xlabel("Frequency (kHz)"); ax.set_ylabel("PSD (dB/Hz)")
-    ax.grid(True, linestyle="--", alpha=0.5)
+    pre = res["tx_pre_hpa"]
+    tx = res["tx"]                                  # recompute HPA at requested back-off
+    saved = tx.hpa_backoff_db
+    tx.hpa_backoff_db = backoff_db
+    post = tx.apply_hpa(pre)
+    tx.hpa_backoff_db = saved
 
+    before = _symbol_points(pre, sps, span, num)
+    after = _symbol_points(post, sps, span, num)
+
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.scatter(np.real(before), np.imag(before), s=10, alpha=0.4,
+               color="steelblue", label="before HPA (RRC filtered)")
+    ax.scatter(np.real(after), np.imag(after), s=10, alpha=0.4,
+               color="darkorange", label="after HPA")
+    ax.set_title(f"RRC Constellation Before / After HPA  (Saleh, backoff {backoff_db:.0f} dB)")
+    ax.set_xlabel("In-phase (I)"); ax.set_ylabel("Quadrature (Q)")
+    ax.set_aspect("equal"); ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(loc="upper right", fontsize=9)
     fig.tight_layout()
     return fig
 
@@ -334,17 +408,27 @@ def make_sweep_figure(sweep: dict):
 def main() -> None:
     cfg = SimConfig()
 
+    # Three separate received-constellation plots, one per noise level
+    last_res = None
     for temp in (0, 20, 290):
         res = simulate(cfg, float(temp))
+        last_res = res
         print(link_budget_str(res))
-        fig = make_run_figure(res)
         path = f"constellation_T{temp}K.png"
-        fig.savefig(path, dpi=120)
+        make_constellation_figure(res).savefig(path, dpi=120)
         print(f"  saved → {path}")
 
+    # One Tx/Rx spectrum (independent of noise level — taken before Rx noise)
+    make_spectrum_figure(last_res).savefig("spectrum.png", dpi=120)
+    print("  saved → spectrum.png")
+
+    # RRC constellation before / after HPA
+    make_hpa_constellation_figure(last_res).savefig("hpa_constellation.png", dpi=120)
+    print("  saved → hpa_constellation.png")
+
+    # BER vs noise temperature sweep
     sweep = run_sweep(cfg, np.arange(0, 301, 10))
-    fig = make_sweep_figure(sweep)
-    fig.savefig("ber_vs_noise.png", dpi=120)
+    make_sweep_figure(sweep).savefig("ber_vs_noise.png", dpi=120)
     print("  saved → ber_vs_noise.png")
 
     plt.show()
